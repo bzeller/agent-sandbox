@@ -48,7 +48,7 @@ You can define global, personal presets that apply across all workspaces automat
     "EDITOR": "vim"
   },
   "mounts": [
-    { "host": "~/.gitconfig", "container": "/home/developer/.gitconfig" }
+    { "host": "~/.config/agent-sandbox/gitconfig", "container": "/home/developer/.gitconfig", "readonly": true }
   ],
   "forward_env": [
     "GH_TOKEN"
@@ -61,7 +61,7 @@ You can define global, personal presets that apply across all workspaces automat
 ```json
 {
   "mounts": [
-    { "host": "~/.gitconfig", "container": "/home/developer/.gitconfig" }
+    { "host": "~/.config/agent-sandbox/gitconfig", "container": "/home/developer/.gitconfig", "readonly": true }
   ],
   "forward_env": [
     "GH_TOKEN",
@@ -74,6 +74,19 @@ You can define global, personal presets that apply across all workspaces automat
   "ssh_auth_sock": true
 }
 ```
+
+### Mounts: read-only and git identity
+Each `mounts` entry takes an optional `"readonly": true`, which mounts the path with podman's `:ro` flag. Changing `readonly` in a workspace config counts as a different mount, so it needs a fresh approval.
+
+The sandbox has no global git identity of its own, and tools such as aider then write a placeholder identity into your repositories. Rather than mounting your real `~/.gitconfig` (which can contain tokens, URL rewrites and signing settings), keep a small file just for the agents, for example `~/.config/agent-sandbox/gitconfig`:
+
+```ini
+[user]
+    name = Your Name
+    email = you@example.com
+```
+
+and mount it read-only as shown in the examples above.
 
 ---
 

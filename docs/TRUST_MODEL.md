@@ -39,6 +39,8 @@ Trust is tracked at the granularity of an **individual configuration item** — 
 6.  **Non-Interactive Defaults:** In headless environments (CI/CD or no TTY), unapproved privileged keys are **denied by default**. Pass `--trust-workspace` to force-grant approvals.
 7.  **Dry-run Safety:** Under `--dry-run`, no approvals are written or modified. Already-approved items are honored in the preview, and any new items are shown as "would prompt".
 
+8.  **Read-only mounts:** a `mounts` entry may set `"readonly": true`. The flag is part of the item's fingerprint, so approving a read-only mount never grants write access: a workspace config that drops `readonly` is treated as a new item and prompts again.
+
 To clear all trusted fingerprints for a workspace, run:
 ```bash
 agent-sandbox --forget-workspace-trust

@@ -235,7 +235,8 @@ def _privileged_items(priv_subset):
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     for m in priv_subset.get("mounts", []):
-        label = f"bind-mount host path '{m['host']}'  →  container '{m['container']}'"
+        mode = " (read-only)" if m.get("readonly") else ""
+        label = f"bind-mount host path '{m['host']}'  →  container '{m['container']}'{mode}"
         items.append((label, fp("mount", m)))
 
     for env in priv_subset.get("forward_env", []):
@@ -635,6 +636,8 @@ def _validate_sidecar_cfg(cfg, allow_privileged=True):
                 )
             if "host" not in m or "container" not in m:
                 raise ValueError("Each mount must have 'host' and 'container' keys.")
+            if "readonly" in m and not isinstance(m["readonly"], bool):
+                raise ValueError("'readonly' in a mount must be true or false.")
 
     # forward_env (PRIVILEGED): list of strings.
     if "forward_env" in cfg:
@@ -715,6 +718,12 @@ def _validate_container_path(path_str, source="sidecar"):
             f"Container mount path from {source} normalized to non-absolute path: {path_str!r} -> {normalised!r}"
         )
     return normalised
+
+
+def _mount_arg(host_path, container_path, readonly=False):
+    """Build the value of a podman '-v' flag for a sidecar mount."""
+    spec = f"{host_path}:{container_path}"
+    return f"{spec}:ro" if readonly else spec
 
 
 def _looks_like_secret_env(name):
@@ -1311,7 +1320,7 @@ def main():
                 )
             cont_p = _validate_container_path(m["container"], source="sidecar")
             _warn_if_sensitive_host_mount(host_p, source="sidecar config")
-            podman_cmd.extend(["-v", f"{host_p}:{cont_p}"])
+            podman_cmd.extend(["-v", _mount_arg(host_p, cont_p, m.get("readonly", False))])
         except (KeyError, ValueError) as e:
             print(f"❌ Error: Invalid mount configuration: {e}")
             sys.exit(1)
@@ -1406,16 +1415,18 @@ def main():
         # Use 'setpriv' to drop privileges while preserving the execution environment (including
         # the PTY) better than su/runuser. We then exec bash as a login shell to load the user's
         # profile and set up PATH correctly.
-        wrapped_cmd = [
-            "setpriv",
-            f"--reuid={CONTAINER_UID}",
-            f"--regid={CONTAINER_GID}",
-            "--init-groups",
-            "/bin/bash",
-            "--login",
-            "-c",
-            f"cd {shlex.quote(str(work_dir))} && {cmd_str}"
-        ]
+        # Newer crun/libkrun versions honor the container user (set by keep-id) and
+        # boot the workload directly as CONTAINER_UID. In that case we are already
+        # unprivileged and 'setpriv --init-groups' would fail with EPERM, so only
+        # drop privileges when actually running as root.
+        inner_cmd = f"cd {shlex.quote(str(work_dir))} && {cmd_str}"
+        drop_script = (
+            'if [ "$(id -u)" -eq 0 ]; then '
+            f'exec setpriv --reuid={CONTAINER_UID} --regid={CONTAINER_GID} --init-groups '
+            '/bin/bash --login -c "$1"; '
+            'else exec /bin/bash --login -c "$1"; fi'
+        )
+        wrapped_cmd = ["/bin/sh", "-c", drop_script, "agent-sandbox", inner_cmd]
     else:
         wrapped_cmd = ["/bin/bash", "--login", "-c", cmd_str]
     podman_cmd.extend(wrapped_cmd)
