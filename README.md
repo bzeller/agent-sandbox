@@ -13,6 +13,7 @@ By utilizing a class-based runtime plugin system and dynamic, hierarchical templ
 * [🔑 OpenCode Credentials](#-opencode-credentials)
 * [🐚 Basic Usage & CLI Examples](#-basic-usage--cli-examples)
 * [🚦 One Sandbox per Workspace](#-one-sandbox-per-workspace)
+* [🔌 ACP Mode (Editor Integration)](#-acp-mode-editor-integration)
 * [🐚 Custom Commands & Shell Access](#-custom-commands--shell-access)
 * [📖 Deep-Dive Documentation](#-deep-dive-documentation)
 
@@ -106,6 +107,7 @@ agent-sandbox --plugin aider
 * `--root`: Run the container as the root user.
 * `--microvm`: Launch the container inside a hardware-isolated KVM microVM.
 * `--update`: Check for and install the latest version of the plugin's tool from GitHub.
+* `--acp`: Run the plugin's Agent Client Protocol server on stdin/stdout for editors such as Zed (see [ACP Mode](#-acp-mode-editor-integration)).
 * `--include-dir`: Include additional directory (HostPath:ContainerPath or just HostPath for auto-mount in `/mnt`).
 * `--debug`: Show paths, resolved sidecar config, generated Dockerfile, and podman commands.
 * `--dry-run`: Output the generated Podman command without executing it.
@@ -152,6 +154,47 @@ container/VM lifetime and is released by the kernel automatically when the
 process exits, including `SIGKILL`. Different workspaces, and different plugins
 in the same workspace, use separate state directories and locks, so they stay
 independent. `--dry-run` does not take the lock.
+
+---
+
+## 🔌 ACP Mode (Editor Integration)
+
+`--acp` runs the plugin's [Agent Client Protocol](https://agentclientprotocol.com)
+server inside the sandbox and connects it to the sandbox's stdin/stdout, which
+is how editors such as Zed talk to an agent. Currently supported by the OpenCode
+plugin. Zed example (`~/.config/zed/settings.json`):
+
+```json
+{
+  "agent_servers": {
+    "OpenCode (Sandbox)": {
+      "type": "custom",
+      "command": "opencode-sandbox",
+      "args": ["--acp"]
+    }
+  }
+}
+```
+
+Use the absolute path from `which opencode-sandbox` if Zed cannot find it.
+
+* stdout carries only the protocol: the sandbox banner, warnings, and image
+  build output go to stderr, and the container runs with `-i` but no TTY.
+* No trust prompts are shown, because stdin belongs to the protocol. New
+  privileged workspace config items are denied; approve them with a normal run
+  or `--trust-workspace` first.
+* Sign in to your provider before starting the editor, for example
+  `opencode-sandbox opencode auth login`. The login is stored in the workspace
+  state and reused by ACP.
+* The first launch may build the workspace image, which can exceed an editor's
+  startup timeout. Run the sandbox normally once beforehand.
+* **MicroVMs are not supported yet.** krun's default networking cannot reach
+  listeners on ephemeral ports ([libkrun#818](https://github.com/libkrun/libkrun/issues/818)),
+  which is how `opencode acp` starts its private server, and passt networking
+  cannot start under rootless krun with released crun versions
+  ([crun#2283](https://github.com/containers/crun/issues/2283)). `--acp` refuses
+  to run when the microVM is enabled by flag or config, rather than silently
+  using weaker isolation.
 
 ---
 

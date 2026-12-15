@@ -31,6 +31,9 @@ class Plugin(BasePlugin):
     
     # Default execution behaviors
     default_cmd = ["cline"]
+    # Optional: Agent Client Protocol server on stdin/stdout, enables --acp.
+    # Exec'd directly without a shell, so use an absolute path.
+    acp_cmd = None
     internal_config_dir = "/home/developer/.config/cline"
     internal_data_dir = "/home/developer/.local/share/cline"
     

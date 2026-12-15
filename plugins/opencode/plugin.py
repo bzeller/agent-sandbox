@@ -15,6 +15,7 @@ class Plugin(BasePlugin):
     container_prefix = "opencode"
 
     default_cmd = ["opencode"]
+    acp_cmd = ["/home/developer/.opencode/bin/opencode", "acp"]
     internal_config_dir = "/home/developer/.config/opencode"
     internal_data_dir = "/home/developer/.local/share/opencode"
 

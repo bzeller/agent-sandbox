@@ -45,6 +45,12 @@ If you want to pin allocations manually, you can override these defaults in your
 
 ---
 
+## ⚠️ Known Limitation: ACP Mode
+
+`--acp` (editor integration) is refused in a microVM. krun's default networking (TSI) cannot reach a guest listener bound to an ephemeral port ([libkrun#818](https://github.com/libkrun/libkrun/issues/818), fixed upstream after libkrun 1.19.8), and `opencode acp` starts its private server exactly that way, so the editor would fail with `OpenCode server is unavailable`. The alternative, passt networking, cannot start under rootless krun with released crun versions ([crun#2283](https://github.com/containers/crun/issues/2283)). The interactive TUI is unaffected: its service uses a fixed port.
+
+---
+
 ## 🩺 The MicroVM Capability Doctor
 
 To prevent obscure, low-level virtualization crashes, `agent-sandbox` runs a graceful capability scan whenever `--microvm` is requested, checking:

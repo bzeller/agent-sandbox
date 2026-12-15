@@ -317,7 +317,7 @@ def _forget_workspace_trust(config_path):
 
 
 def _resolve_privileged_trust(
-    config_path, priv_subset, trust_flag, debug=False, dry_run=False
+    config_path, priv_subset, trust_flag, debug=False, dry_run=False, interactive=True
 ):
     """Return the set of approved item fingerprints to honor for this config.
 
@@ -386,7 +386,8 @@ def _resolve_privileged_trust(
         return already
 
     # Interactive consent only if we actually have a terminal to ask at.
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    # ACP mode passes interactive=False: stdin belongs to the protocol.
+    if interactive and sys.stdin.isatty() and sys.stdout.isatty():
         print(
             "\n⚠️  This workspace's config requests NEW host-level access from inside the sandbox:\n"
             f"{requested}\n"
@@ -484,7 +485,7 @@ def _merge_config(dest, src):
 
 
 def load_sidecar_config(
-    work_dir, plugin_name, debug=False, trust_flag=False, dry_run=False
+    work_dir, plugin_name, debug=False, trust_flag=False, dry_run=False, interactive=True
 ):
     """Resolve sidecar configuration using the trust-tiered model.
 
@@ -555,7 +556,12 @@ def load_sidecar_config(
             priv_subset = _privileged_subset(workspace)
             if priv_subset:
                 approved_fps = _resolve_privileged_trust(
-                    wp, priv_subset, trust_flag, debug=debug, dry_run=dry_run
+                    wp,
+                    priv_subset,
+                    trust_flag,
+                    debug=debug,
+                    dry_run=dry_run,
+                    interactive=interactive,
                 )
                 honored = _filter_priv_subset_by_fingerprints(priv_subset, approved_fps)
                 if honored:
@@ -1057,6 +1063,36 @@ def _describe_lock_holder(raw):
     return ", ".join(parts) if parts else "unknown process"
 
 
+# --- ACP MODE ---
+#
+# `--acp` runs the plugin's Agent Client Protocol server so an editor can talk
+# to it over the sandbox's stdin/stdout (newline-delimited JSON-RPC). That
+# needs a raw, separate stream: podman runs with '-i' but never '-t' (a TTY
+# merges stderr into stdout, echoes input and rewrites newlines), the command
+# is exec'd directly without a shell or login profile, and everything the
+# orchestrator itself prints goes to stderr.
+#
+# MicroVMs are not supported: krun's default networking cannot reach listeners
+# on ephemeral ports (libkrun#818), which is how `opencode acp` starts its
+# private server, and the passt alternative cannot start under rootless krun
+# with released crun versions (crun#2283).
+ACP_MICROVM_UNSUPPORTED = (
+    "ACP mode does not work in a microVM yet: krun cannot reach listeners on "
+    "ephemeral ports (libkrun#818), which OpenCode's ACP server relies on, and "
+    "passt networking cannot start under rootless krun (crun#2283). Run --acp "
+    "without --microvm (and without \"microvm\": true in the config)."
+)
+
+
+def _acp_command(plugin, cmd_args):
+    """Return the ACP argv for ``plugin``, or raise ValueError."""
+    if not plugin.acp_cmd:
+        raise ValueError(f"Plugin '{plugin.name}' does not support ACP mode.")
+    if cmd_args:
+        raise ValueError("ACP mode does not accept extra command arguments.")
+    return list(plugin.acp_cmd)
+
+
 # --- MAIN ORCHESTRATOR ---
 
 
@@ -1092,6 +1128,11 @@ def main():
     parser.add_argument("--root", action="store_true", help="Run container as root")
     parser.add_argument("--microvm", action="store_true", help="Launch the container inside a hardware-virtualized krun MicroVM")
     parser.add_argument(
+        "--acp",
+        action="store_true",
+        help="Run the plugin's Agent Client Protocol server on stdin/stdout (for editors such as Zed)",
+    )
+    parser.add_argument(
         "--update",
         action="store_true",
         help="Check for and install updates for the plugin",
@@ -1119,6 +1160,21 @@ def main():
     args = parser.parse_args()
 
     plugin = PLUGINS[args.plugin]
+
+    # ACP owns stdin/stdout. Validate early and send all of our own output to
+    # stderr; child processes still inherit the real stdout.
+    acp_target = None
+    if args.acp:
+        try:
+            acp_target = _acp_command(plugin, args.cmd_args)
+        except ValueError as e:
+            print(f"❌ Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        if args.microvm:
+            print(f"❌ Error: {ACP_MICROVM_UNSUPPORTED}", file=sys.stderr)
+            sys.exit(1)
+        sys.stdout.flush()
+        sys.stdout = sys.stderr
 
     # 1. Resolve Paths & Configuration
     work_dir = Path.cwd().resolve()
@@ -1158,7 +1214,11 @@ def main():
     # preview and must not be blocked by it.
     if not args.dry_run:
         try:
-            _held_workspace_locks.append(_acquire_workspace_lock(ws_meta_dir))
+            _held_workspace_locks.append(
+                _acquire_workspace_lock(
+                    ws_meta_dir, mode="acp" if args.acp else "interactive"
+                )
+            )
         except WorkspaceLockBusy as e:
             print(
                 f"❌ Error: Another sandbox is already running for this workspace:\n"
@@ -1179,7 +1239,11 @@ def main():
         debug=args.debug,
         trust_flag=args.trust_workspace,
         dry_run=args.dry_run,
+        interactive=not args.acp,
     )
+    if args.acp and cfg.get("microvm", False):
+        print(f"❌ Error: {ACP_MICROVM_UNSUPPORTED}")
+        sys.exit(1)
     template_content = template_path.read_text()
 
     # Render Dockerfile
@@ -1278,6 +1342,8 @@ def main():
             # and could allow unintended COPY/ADD instructions to pick up
             # workspace files.  The generated Dockerfile lives in ws_meta_dir
             # and needs no files from outside it.
+            # In ACP mode stdout is the protocol channel, so build output goes
+            # to stderr.
             subprocess.run(
                 [
                     "podman",
@@ -1291,6 +1357,7 @@ def main():
                     str(ws_meta_dir),
                 ],
                 check=True,
+                stdout=sys.stderr if args.acp else None,
             )
 
             # Build succeeded! Clean up older workspace images to prevent disk clutter
@@ -1323,7 +1390,9 @@ def main():
     podman_cmd = [
         "podman",
         "run",
-        "-it",
+        # ACP: '-i' only (see ACP MODE above); '--init' reaps the agent's
+        # child processes and forwards signals to it.
+        *(["-i", "--init"] if args.acp else ["-it"]),
         "--rm",
         "--name",
         container_name,
@@ -1468,7 +1537,7 @@ def main():
     # Normal Execution
     podman_cmd.append(image_tag)
 
-    # Wrap target command in login shell.
+    # Wrap target command in login shell (except in ACP mode, see below).
     # We bypass private D-Bus wrapping (dbus-run-session) inside hardware-virtualized
     # microVMs (krun) because the VM's guest OS already guarantees perfect isolation.
     # Standard container namespace runs continue to use the private D-Bus session
@@ -1479,7 +1548,10 @@ def main():
     target_cmd = args.cmd_args if args.cmd_args else plugin.default_cmd
     cmd_str = " ".join(shlex.quote(arg) for arg in target_cmd)
 
-    if is_micro_enabled:
+    if acp_target is not None:
+        # ACP: exec the agent directly; a login shell could print to stdout.
+        wrapped_cmd = acp_target
+    elif is_micro_enabled:
         # Securely step down from root (UID 0) to 'developer' (CONTAINER_UID) inside the
         # MicroVM guest kernel before executing the target tool. This is a critical krun
         # security constraint: krun completely ignores the Dockerfile USER directive and
@@ -1526,7 +1598,10 @@ def main():
                 pass
         if args.debug:
             print(f"DEBUG: podman_cmd={' '.join(podman_cmd)}")
-        subprocess.run(podman_cmd)
+        result = subprocess.run(podman_cmd)
+        # ACP clients use the exit status to detect a failed agent.
+        if args.acp:
+            sys.exit(result.returncode)
 
 
 if __name__ == "__main__":

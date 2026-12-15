@@ -41,6 +41,8 @@ Trust is tracked at the granularity of an **individual configuration item** — 
 
 8.  **Read-only mounts:** a `mounts` entry may set `"readonly": true`. The flag is part of the item's fingerprint, so approving a read-only mount never grants write access: a workspace config that drops `readonly` is treated as a new item and prompts again.
 
+9.  **ACP mode never prompts:** with `--acp`, stdin belongs to the Agent Client Protocol, so new privileged items are denied (with a warning on stderr). Approve them with a normal run or `--trust-workspace` first.
+
 To clear all trusted fingerprints for a workspace, run:
 ```bash
 agent-sandbox --forget-workspace-trust

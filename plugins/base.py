@@ -44,6 +44,10 @@ class BasePlugin:
     container_prefix = ""
 
     default_cmd = []
+    # Command that starts the tool's Agent Client Protocol server on
+    # stdin/stdout. It is exec'd directly (no shell), so use an absolute path.
+    # None means the plugin does not support --acp.
+    acp_cmd = None
     internal_config_dir = ""
     internal_data_dir = ""
 
