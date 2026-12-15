@@ -12,6 +12,7 @@ By utilizing a class-based runtime plugin system and dynamic, hierarchical templ
 * [📦 Installation & Symlink Setups](#-installation--symlink-setups)
 * [🔑 OpenCode Credentials](#-opencode-credentials)
 * [🐚 Basic Usage & CLI Examples](#-basic-usage--cli-examples)
+* [🚦 One Sandbox per Workspace](#-one-sandbox-per-workspace)
 * [🐚 Custom Commands & Shell Access](#-custom-commands--shell-access)
 * [📖 Deep-Dive Documentation](#-deep-dive-documentation)
 
@@ -20,6 +21,7 @@ By utilizing a class-based runtime plugin system and dynamic, hierarchical templ
 ## 🚀 Key Features
 
 * **Multi-Plugin Support:** Switch between different AI coding tools (`opencode`, `aider`, `claude`) seamlessly.
+* **Single Instance per Workspace:** A per-plugin workspace lock stops a second sandbox from sharing (and corrupting) one state directory.
 * **Symlink-Safe Auto-Detection:** Dynamically executes the correct plugin when symlinked to your `PATH` (e.g. calling `aider-sandbox` runs Aider, `claude-sandbox` runs Claude).
 * **Workspace Isolation:** Project session logs, metadata, and caches are completely isolated per directory.
 * **Private D-Bus & Runtime Sessions:** Prevents multi-instance collisions (such as JS `GType` errors) by wrapping standard container executions in private D-Bus and runtime sessions.
@@ -127,6 +129,29 @@ There is no browser inside the sandbox. The OpenCode image ships a small `xdg-op
 Providers that read their credentials from the environment (for example Vertex through `GOOGLE_CLOUD_PROJECT` plus a mounted `~/.config/gcloud`) need no login. Pass them with `forward_env`/`mounts` in the [sidecar config](docs/SIDECAR_CONFIG.md).
 
 An `auth.json` left over at `~/.config/opencode-sandbox/auth.json` from earlier versions is no longer used or modified. Delete it once your workspaces are connected.
+
+---
+
+## 🚦 One Sandbox per Workspace
+
+Starting a sandbox takes an exclusive, non-blocking lock on
+`ws-<hash>/.sandbox.lock` in the workspace's state directory. A second sandbox
+for the **same plugin and workspace** fails immediately instead of running next
+to the first one:
+
+```text
+❌ Error: Another sandbox is already running for this workspace:
+   /home/you/project
+   Held by: pid=12345, mode=interactive, started=...
+   Two sandboxes sharing one workspace state can corrupt it. Stop the other sandbox and try again.
+```
+
+Both instances would otherwise share the same state directory (config,
+sessions, SQLite database). The lock is held for the whole build and
+container/VM lifetime and is released by the kernel automatically when the
+process exits, including `SIGKILL`. Different workspaces, and different plugins
+in the same workspace, use separate state directories and locks, so they stay
+independent. `--dry-run` does not take the lock.
 
 ---
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -9,6 +10,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -999,6 +1001,62 @@ def migrate_legacy_workspace_dir(xdg_data, work_dir):
     return new_dir
 
 
+# --- SINGLE-INSTANCE WORKSPACE LOCK ---
+#
+# Two sandboxes for the same plugin + workspace would share one state directory
+# (config, sessions, SQLite DB, ...). Tools such as OpenCode do coordinate
+# through SQLite, but a second full instance is still risky (duplicate
+# services/containers, concurrent first-start migrations, two writers on one
+# session) and is never what the user wants by accident.
+#
+# We take an exclusive, non-blocking advisory lock on a per-workspace file for
+# the lifetime of the process. flock() is released automatically by the kernel
+# when the process exits (including SIGKILL), so there is no stale-lock cleanup
+# and no PID-liveness probing. The lock file is intentionally never unlinked:
+# removing it would let a second process lock a fresh inode and defeat the
+# exclusion.
+class WorkspaceLockBusy(RuntimeError):
+    """Another sandbox currently holds this workspace's lock."""
+
+
+def _workspace_lock_path(ws_meta_dir):
+    return ws_meta_dir / ".sandbox.lock"
+
+
+# Open handles of held workspace locks. Keeping a reference for the life of the
+# process guarantees flock() is not released early by garbage collection.
+_held_workspace_locks = []
+
+
+def _acquire_workspace_lock(ws_meta_dir, mode="interactive"):
+    """Acquire the exclusive workspace lock, or raise WorkspaceLockBusy.
+
+    The returned file object must be kept alive for as long as the sandbox
+    runs; closing it (or process exit) releases the lock.
+    """
+    path = _workspace_lock_path(ws_meta_dir)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    handle = os.fdopen(fd, "r+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.seek(0)
+        holder = handle.read().strip()
+        handle.close()
+        raise WorkspaceLockBusy(holder) from None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"pid={os.getpid()}\nmode={mode}\nstarted={int(time.time())}\n")
+    handle.flush()
+    return handle
+
+
+def _describe_lock_holder(raw):
+    """Turn the lock file's key=value lines into a compact description."""
+    parts = [line.strip() for line in (raw or "").splitlines() if line.strip()]
+    return ", ".join(parts) if parts else "unknown process"
+
+
 # --- MAIN ORCHESTRATOR ---
 
 
@@ -1094,6 +1152,22 @@ def main():
     ws_meta_dir.mkdir(parents=True, exist_ok=True)
     ws_config_dir.mkdir(parents=True, exist_ok=True)
     xdg_config.mkdir(parents=True, exist_ok=True)
+
+    # Enforce one sandbox per plugin + workspace. The lock is held until this
+    # process exits; the kernel releases it even on SIGKILL. --dry-run is a
+    # preview and must not be blocked by it.
+    if not args.dry_run:
+        try:
+            _held_workspace_locks.append(_acquire_workspace_lock(ws_meta_dir))
+        except WorkspaceLockBusy as e:
+            print(
+                f"❌ Error: Another sandbox is already running for this workspace:\n"
+                f"   {work_dir}\n"
+                f"   Held by: {_describe_lock_holder(str(e))}\n"
+                f"   Two sandboxes sharing one workspace state can corrupt it. "
+                f"Stop the other sandbox and try again."
+            )
+            sys.exit(1)
 
     # Let the plugin dynamically initialize its own folders, files, and migrations
     plugin.initialize(ws_meta_dir, xdg_config)
