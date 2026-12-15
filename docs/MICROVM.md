@@ -45,9 +45,16 @@ If you want to pin allocations manually, you can override these defaults in your
 
 ---
 
-## ⚠️ Known Limitation: ACP Mode
+## 🔌 ACP Mode in a MicroVM
 
-`--acp` (editor integration) is refused in a microVM. krun's default networking (TSI) cannot reach a guest listener bound to an ephemeral port ([libkrun#818](https://github.com/libkrun/libkrun/issues/818), fixed upstream after libkrun 1.19.8), and `opencode acp` starts its private server exactly that way, so the editor would fail with `OpenCode server is unavailable`. The alternative, passt networking, cannot start under rootless krun with released crun versions ([crun#2283](https://github.com/containers/crun/issues/2283)). The interactive TUI is unaffected: its service uses a fixed port.
+`--acp` (editor integration) works in a microVM with **crun 1.31 or newer** and the **`passt`** package (`/usr/bin/passt`). Two things differ from a standard container:
+
+*   **passt networking** (`--annotation krun.use_passt=1`). krun's default networking (TSI) cannot reach a guest listener bound to an ephemeral port ([libkrun#818](https://github.com/libkrun/libkrun/issues/818); the fix needs libkrun 2.0), and `opencode acp` starts its private server exactly that way, so the editor would fail with `OpenCode server is unavailable`. passt gives the guest a real NIC with its own loopback. crun versions before 1.31 cannot start passt under rootless krun ([crun#2283](https://github.com/containers/crun/issues/2283)) and fail with `... HANDLER_CONFIGURE_AFTER_MOUNTS: start passt`.
+*   **Pipes around the agent.** Without a TTY, the guest's stdin and stdout are virtio-console port devices (`/dev/vport*`). Plain readers such as `cat` handle them, but Bun-based agents like OpenCode never see the client's requests. The agent therefore runs as `cat | agent | cat`, which gives it real pipes; closing stdin still ends the session.
+
+Only ACP mode uses passt. The interactive TUI keeps TSI, which is fine for its fixed-port service.
+
+Before starting, `--acp` checks the `krun`/`crun` version and `/usr/bin/passt`, and stops with a clear message if crun is older than 1.31 or passt is missing. Some crun builds print `crun version UNKNOWN` and report the release on the `commit:` line instead; both forms are recognized. If the version cannot be determined at all, a warning is printed and the sandbox starts anyway.
 
 ---
 

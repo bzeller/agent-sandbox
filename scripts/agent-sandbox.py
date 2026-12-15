@@ -85,6 +85,9 @@ PLUGINS = discover_plugins()
 CONTAINER_UID = 1000
 CONTAINER_GID = 1000
 MIN_PODMAN_VERSION = (4, 3)
+# ACP in a microVM needs passt networking, which rootless krun can only start
+# from crun 1.31 on (crun#2283).
+MIN_CRUN_VERSION_ACP_MICROVM = (1, 31)
 
 # --- RESOLUTION UTILITIES ---
 
@@ -1072,15 +1075,19 @@ def _describe_lock_holder(raw):
 # is exec'd directly without a shell or login profile, and everything the
 # orchestrator itself prints goes to stderr.
 #
-# MicroVMs are not supported: krun's default networking cannot reach listeners
-# on ephemeral ports (libkrun#818), which is how `opencode acp` starts its
-# private server, and the passt alternative cannot start under rootless krun
-# with released crun versions (crun#2283).
-ACP_MICROVM_UNSUPPORTED = (
-    "ACP mode does not work in a microVM yet: krun cannot reach listeners on "
-    "ephemeral ports (libkrun#818), which OpenCode's ACP server relies on, and "
-    "passt networking cannot start under rootless krun (crun#2283). Run --acp "
-    "without --microvm (and without \"microvm\": true in the config)."
+# In a krun microVM two extra steps are needed (requires crun >= 1.31):
+#   * passt networking (krun.use_passt=1). krun's default TSI networking cannot
+#     reach listeners on ephemeral ports (libkrun#818), which is how
+#     `opencode acp` starts its private server.
+#   * Pipes around the agent. Without a TTY the guest's stdin/stdout are
+#     virtio-console port devices, which `cat` reads fine but Bun-based agents
+#     do not; `cat | agent | cat` hands the agent real pipes. Client EOF still
+#     propagates: the first cat exits, the agent sees EOF and exits.
+ACP_MICROVM_SCRIPT = (
+    'set -o pipefail; cd "$1" || exit 1; shift; '
+    'if [ "$(id -u)" -eq 0 ]; then '
+    f'cat | setpriv --reuid={CONTAINER_UID} --regid={CONTAINER_GID} --init-groups "$@" | cat; '
+    'else cat | "$@" | cat; fi'
 )
 
 
@@ -1091,6 +1098,57 @@ def _acp_command(plugin, cmd_args):
     if cmd_args:
         raise ValueError("ACP mode does not accept extra command arguments.")
     return list(plugin.acp_cmd)
+
+
+def _acp_microvm_command(acp_argv, work_dir):
+    """Wrap the ACP argv for a krun guest (see ACP_MICROVM_SCRIPT).
+
+    krun ignores the image's USER on older crun/libkrun versions, so drop from
+    root to the mapped container user when needed, like the interactive path.
+    """
+    return ["/bin/bash", "-c", ACP_MICROVM_SCRIPT, "agent-sandbox", str(work_dir), *acp_argv]
+
+
+def _passt_available():
+    # crun starts passt from this fixed path.
+    return Path("/usr/bin/passt").exists()
+
+
+def _parse_crun_version(output):
+    """Extract crun's version tuple from `crun --version` output, or None.
+
+    Normally the first line is "crun version 1.31". Builds made from a release
+    tarball without git metadata print "crun version UNKNOWN" and put the
+    release on the "commit:" line instead ("commit: 1.31"); a real git commit
+    there is a hex hash and is ignored.
+    """
+    for pattern in (
+        r"^crun version (\d+(?:\.\d+)+)\b",
+        r"^commit: (\d+(?:\.\d+)+)\s*$",
+    ):
+        match = re.search(pattern, output or "", re.MULTILINE)
+        if match:
+            return tuple(int(part) for part in match.group(1).split("."))
+    return None
+
+
+def _krun_runtime_version():
+    """Version of the crun binary podman uses for --runtime krun, or None.
+
+    `krun` is a symlink to crun (package crun-krun), so either answers.
+    """
+    import shutil
+
+    binary = shutil.which("krun") or shutil.which("crun")
+    if not binary:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return _parse_crun_version(result.stdout)
 
 
 # --- MAIN ORCHESTRATOR ---
@@ -1170,9 +1228,6 @@ def main():
         except ValueError as e:
             print(f"❌ Error: {e}", file=sys.stderr)
             sys.exit(1)
-        if args.microvm:
-            print(f"❌ Error: {ACP_MICROVM_UNSUPPORTED}", file=sys.stderr)
-            sys.exit(1)
         sys.stdout.flush()
         sys.stdout = sys.stderr
 
@@ -1241,9 +1296,31 @@ def main():
         dry_run=args.dry_run,
         interactive=not args.acp,
     )
-    if args.acp and cfg.get("microvm", False):
-        print(f"❌ Error: {ACP_MICROVM_UNSUPPORTED}")
-        sys.exit(1)
+    acp_microvm = args.acp and bool(args.microvm or cfg.get("microvm", False))
+    if acp_microvm:
+        required = ".".join(str(p) for p in MIN_CRUN_VERSION_ACP_MICROVM)
+        crun_version = _krun_runtime_version()
+        if crun_version is None:
+            print(
+                f"⚠️  Warning: could not determine the crun/krun version. ACP mode "
+                f"in a microVM needs crun {required} or newer; older versions fail "
+                f"with '... start passt'."
+            )
+        elif crun_version < MIN_CRUN_VERSION_ACP_MICROVM:
+            found = ".".join(str(p) for p in crun_version)
+            print(
+                f"❌ Error: ACP mode in a microVM needs crun {required} or newer "
+                f"(found {found}): older versions cannot start passt networking "
+                f"under rootless krun (crun#2283). Update the 'crun' and "
+                f"'crun-krun' packages, or run --acp without the microVM."
+            )
+            sys.exit(1)
+        if not _passt_available():
+            print(
+                "❌ Error: ACP mode in a microVM needs passt networking, but "
+                "/usr/bin/passt is missing. Install the 'passt' package."
+            )
+            sys.exit(1)
     template_content = template_path.read_text()
 
     # Render Dockerfile
@@ -1390,9 +1467,14 @@ def main():
     podman_cmd = [
         "podman",
         "run",
-        # ACP: '-i' only (see ACP MODE above); '--init' reaps the agent's
-        # child processes and forwards signals to it.
-        *(["-i", "--init"] if args.acp else ["-it"]),
+        # ACP: '-i' only (see ACP MODE above). In a container '--init' reaps
+        # the agent's child processes and forwards signals to it; a krun guest
+        # has its own init.
+        *(
+            ["-i"] if acp_microvm
+            else ["-i", "--init"] if args.acp
+            else ["-it"]
+        ),
         "--rm",
         "--name",
         container_name,
@@ -1427,6 +1509,9 @@ def main():
 
     # Configure hardware-virtualized microVM runtime (krun) if requested
     is_micro_enabled, micro_cpus, micro_ram = _apply_microvm_runtime(podman_cmd, cfg, args)
+    if acp_microvm:
+        # See ACP_MICROVM_SCRIPT: TSI cannot serve the agent's private server.
+        podman_cmd.extend(["--annotation", "krun.use_passt=1"])
 
     # Dynamically mount isolated config and data directories only if defined by the plugin.
     # This prevents masking standard tool-compiled program directories inside the container
@@ -1548,7 +1633,9 @@ def main():
     target_cmd = args.cmd_args if args.cmd_args else plugin.default_cmd
     cmd_str = " ".join(shlex.quote(arg) for arg in target_cmd)
 
-    if acp_target is not None:
+    if acp_target is not None and is_micro_enabled:
+        wrapped_cmd = _acp_microvm_command(acp_target, work_dir)
+    elif acp_target is not None:
         # ACP: exec the agent directly; a login shell could print to stdout.
         wrapped_cmd = acp_target
     elif is_micro_enabled:

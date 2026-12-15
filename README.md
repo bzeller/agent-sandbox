@@ -188,13 +188,14 @@ Use the absolute path from `which opencode-sandbox` if Zed cannot find it.
   state and reused by ACP.
 * The first launch may build the workspace image, which can exceed an editor's
   startup timeout. Run the sandbox normally once beforehand.
-* **MicroVMs are not supported yet.** krun's default networking cannot reach
-  listeners on ephemeral ports ([libkrun#818](https://github.com/libkrun/libkrun/issues/818)),
-  which is how `opencode acp` starts its private server, and passt networking
-  cannot start under rootless krun with released crun versions
-  ([crun#2283](https://github.com/containers/crun/issues/2283)). `--acp` refuses
-  to run when the microVM is enabled by flag or config, rather than silently
-  using weaker isolation.
+* **MicroVMs** (`--acp --microvm`, or `"microvm": true`) need **crun 1.31 or
+  newer** and the **`passt`** package. ACP then uses passt networking, because
+  krun's default TSI networking cannot reach listeners on ephemeral ports
+  ([libkrun#818](https://github.com/libkrun/libkrun/issues/818)), which is how
+  `opencode acp` starts its private server. Older crun versions cannot start
+  passt under rootless krun ([crun#2283](https://github.com/containers/crun/issues/2283))
+  and fail with `... HANDLER_CONFIGURE_AFTER_MOUNTS: start passt`. See
+  [MicroVMs](docs/MICROVM.md#-acp-mode-in-a-microvm).
 
 ---
 
